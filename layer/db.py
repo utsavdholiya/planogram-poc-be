@@ -148,5 +148,67 @@ def get_layouts(store_id):
     return r['Items']
 
 
+
+# ── Admin CRUD ──────────────────────────────────────────────────────────────
+
+def list_stores():
+    r = get_table().scan(
+        FilterExpression=Attr('PK').begins_with('STORE#') & Attr('SK').eq('META')
+    )
+    return r['Items']
+
+
+def put_store(store_data):
+    sid = store_data['store_id']
+    get_table().put_item(Item={
+        'PK': store_pk(sid),
+        'SK': 'META',
+        **store_data,
+    })
+
+
+def delete_store(store_id):
+    table = get_table()
+    r = table.query(
+        KeyConditionExpression=Key('PK').eq(store_pk(store_id))
+    )
+    with table.batch_writer() as batch:
+        for item in r['Items']:
+            batch.delete_item(Key={'PK': item['PK'], 'SK': item['SK']})
+
+
+def put_zone(store_id, zone_data):
+    zid = zone_data['zone_id']
+    get_table().put_item(Item={
+        'PK': store_pk(store_id),
+        'SK': f'ZONE#{zid}',
+        'store_id': store_id,
+        **zone_data,
+    })
+
+
+def delete_zone(store_id, zone_id):
+    get_table().delete_item(Key={
+        'PK': store_pk(store_id),
+        'SK': f'ZONE#{zone_id}',
+    })
+
+
+def put_sku(sku_data):
+    sid = sku_data['sku_id']
+    existing = get_table().get_item(Key={'PK': sku_pk(sid), 'SK': 'META'}).get('Item', {})
+    existing.update(sku_data)
+    existing['PK'] = sku_pk(sid)
+    existing['SK'] = 'META'
+    get_table().put_item(Item=existing)
+
+
+def delete_sku(sku_id):
+    get_table().delete_item(Key={
+        'PK': sku_pk(sku_id),
+        'SK': 'META',
+    })
+
+
 def get_anthropic_key():
     return os.environ.get('ANTHROPIC_API_KEY', '')

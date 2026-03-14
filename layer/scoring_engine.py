@@ -11,7 +11,6 @@ def score_layout(layout, zones, skus, derived_params, config):
     conv = float(p['base_conv_score'])
     margin = float(p['base_margin_score'])
     exp = float(p['base_exp_score'])
-    brand = float(p['base_brand_score'])
 
     sku_map = {s['sku_id']: s for s in skus}
     zone_map = {z['zone_id']: z for z in zones}
@@ -23,7 +22,9 @@ def score_layout(layout, zones, skus, derived_params, config):
             continue
         zone_skus = [sku_map[sid] for sid in sku_ids if sid in sku_map]
         is_hero = zone['zone_type'] == 'hero'
-        max_skus = max(1, round(int(zone['sq_ft']) / p['avg_sku_footprint']))
+        is_aisle = zone['zone_type'] == 'aisle'
+        zone_sqft = int(zone['sq_ft'])
+        max_skus = max(1, round(zone_sqft / p['avg_sku_footprint']))
 
         for sku in zone_skus:
             cat_conv = conv_rates.get(sku['cat_id'], p['avg_conversion_rate'])
@@ -31,10 +32,13 @@ def score_layout(layout, zones, skus, derived_params, config):
             season_bonus = p['seasonal_conv_bonuses'].get(
                 sku['cat_id'], {}
             ).get(config['season'], 0)
+            sku_margin = float(sku.get('margin_pct', 0))
 
+            # ── CONVERSION rules ─────────────────────────────────────
             if is_hero:
-                cb = round((cat_conv / p['avg_conversion_rate'] - 1) * 15)
-                if sku['display_type'] == 'hero' and cb > 0:
+                # Hero display SKU with above-avg conversion in hero zone
+                cb = round((cat_conv / max(p['avg_conversion_rate'], 0.0001) - 1) * 15)
+                if sku.get('display_type') == 'hero' and cb > 0:
                     conv += cb
                     trace.append({
                         'rule': 'hero_sku_at_hero_zone',
@@ -44,31 +48,19 @@ def score_layout(layout, zones, skus, derived_params, config):
                         'data': f"conv {round(cat_conv * 100, 2)}% vs avg {round(p['avg_conversion_rate'] * 100, 2)}%"
                     })
 
-                if sku.get('campaign_tag') == config.get('campaign'):
-                    b = round(season_bonus * 1.5)
+                # Campaign SKU at hero zone
+                if sku.get('campaign_tag') and sku.get('campaign_tag') == config.get('campaign'):
+                    b = max(3, round(season_bonus * 1.5))
                     conv += b
                     trace.append({
                         'rule': 'campaign_at_hero',
                         'sku': sku['sku_id'],
                         'delta': f'+{b}',
                         'dim': 'conv',
-                        'data': f"campaign={sku['campaign_tag']}, bonus={season_bonus}"
+                        'data': f"campaign={sku.get('campaign_tag')}, season_bonus={season_bonus}"
                     })
 
-                if float(sku['margin_pct']) > p['high_margin_threshold']:
-                    mb = round(
-                        (float(sku['margin_pct']) - p['avg_margin_pct'])
-                        / p['avg_margin_pct'] * 20
-                    )
-                    margin += mb
-                    trace.append({
-                        'rule': 'high_margin_at_hero',
-                        'sku': sku['sku_id'],
-                        'delta': f'+{mb}',
-                        'dim': 'margin',
-                        'data': f"margin {sku['margin_pct']}% > threshold {p['high_margin_threshold']}%"
-                    })
-
+                # Priority SKU at hero zone
                 if sku['sku_id'] in config.get('priority_skus', []):
                     pb = round(p['hero_conv_bonus'] * 0.8)
                     conv += pb
@@ -80,21 +72,8 @@ def score_layout(layout, zones, skus, derived_params, config):
                         'data': 'manually tagged as priority'
                     })
 
-                if float(sku['margin_pct']) < p['low_margin_threshold']:
-                    mp = -round(
-                        (p['avg_margin_pct'] - float(sku['margin_pct']))
-                        / p['avg_margin_pct'] * 25
-                    )
-                    margin += mp
-                    trace.append({
-                        'rule': 'low_margin_at_hero',
-                        'sku': sku['sku_id'],
-                        'delta': str(mp),
-                        'dim': 'margin',
-                        'data': f"margin {sku['margin_pct']}% < threshold {p['low_margin_threshold']}%"
-                    })
-
-                if sku['price_tier'] == 'budget':
+                # Budget tier in hero → penalise conversion
+                if sku.get('price_tier') == 'budget':
                     bp = -round(p['hero_conv_bonus'] * 0.3)
                     conv += bp
                     trace.append({
@@ -102,42 +81,113 @@ def score_layout(layout, zones, skus, derived_params, config):
                         'sku': sku['sku_id'],
                         'delta': str(bp),
                         'dim': 'conv',
-                        'data': 'budget tier weakens brand signal at hero zone'
+                        'data': 'budget tier in hero zone hurts conversion'
                     })
 
-            if season_boost >= 1.5 and is_hero:
-                sb = round(season_boost * 8)
+            # Seasonal rules (hero zone only)
+            if is_hero and season_boost >= 1.3:
+                sb = round(season_boost * 6)
                 conv += sb
                 trace.append({
                     'rule': 'high_season_at_hero',
                     'sku': sku['sku_id'],
                     'delta': f'+{sb}',
                     'dim': 'conv',
-                    'data': f"boost {season_boost}x >= 1.5 in {config['season']}"
+                    'data': f"boost {season_boost}x in {config['season']}"
                 })
-            elif season_boost <= 0.7 and is_hero:
-                sb = -round((1 - season_boost) * 15)
+            elif is_hero and season_boost <= 0.7:
+                sb = -round((1 - season_boost) * 12)
                 conv += sb
                 trace.append({
                     'rule': 'low_season_at_hero',
                     'sku': sku['sku_id'],
                     'delta': str(sb),
                     'dim': 'conv',
-                    'data': f"boost {season_boost}x <= 0.7 in {config['season']}"
+                    'data': f"boost {season_boost}x in {config['season']} — off season"
                 })
 
-        if len(zone_skus) > max_skus:
-            overflow = len(zone_skus) - max_skus
-            ep = -(overflow * round(int(zone['sq_ft']) / 100))
+            # ── MARGIN rules ─────────────────────────────────────────
+            if is_hero and sku_margin > p['high_margin_threshold']:
+                mb = round(
+                    (sku_margin - p['avg_margin_pct'])
+                    / max(p['avg_margin_pct'], 1) * 20
+                )
+                margin += mb
+                trace.append({
+                    'rule': 'high_margin_at_hero',
+                    'sku': sku['sku_id'],
+                    'delta': f'+{mb}',
+                    'dim': 'margin',
+                    'data': f"margin {sku_margin}% > threshold {p['high_margin_threshold']}%"
+                })
+
+            if is_hero and sku_margin < p['low_margin_threshold']:
+                mp = -round(
+                    (p['avg_margin_pct'] - sku_margin)
+                    / max(p['avg_margin_pct'], 1) * 25
+                )
+                margin += mp
+                trace.append({
+                    'rule': 'low_margin_at_hero',
+                    'sku': sku['sku_id'],
+                    'delta': str(mp),
+                    'dim': 'margin',
+                    'data': f"margin {sku_margin}% < threshold {p['low_margin_threshold']}%"
+                })
+
+            # High margin in aisle → small bonus
+            if is_aisle and sku_margin > p['high_margin_threshold']:
+                mb = round(
+                    (sku_margin - p['avg_margin_pct'])
+                    / max(p['avg_margin_pct'], 1) * 8
+                )
+                margin += mb
+                trace.append({
+                    'rule': 'high_margin_at_aisle',
+                    'sku': sku['sku_id'],
+                    'delta': f'+{mb}',
+                    'dim': 'margin',
+                    'data': f"margin {sku_margin}% in aisle — good placement"
+                })
+
+        # ── CX FLOW / EXPERIENCE rules ───────────────────────────────
+        # Zone overcrowding
+        used_sqft = sum(int(sku_map.get(sid, {}).get('floor_space', 0)) for sid in sku_ids)
+        if used_sqft > zone_sqft:
+            overflow_pct = round((used_sqft - zone_sqft) / zone_sqft * 100)
+            ep = -round(overflow_pct * 0.3)
             exp += ep
             trace.append({
                 'rule': 'zone_overcrowded',
                 'zone': zone_id,
                 'delta': str(ep),
                 'dim': 'exp',
-                'data': f"{len(zone_skus)} SKUs, max={max_skus} for {zone['sq_ft']}sqft"
+                'data': f"{used_sqft}/{zone_sqft} sq ft ({overflow_pct}% over capacity)"
+            })
+        elif len(zone_skus) > max_skus:
+            overflow = len(zone_skus) - max_skus
+            ep = -(overflow * 2)
+            exp += ep
+            trace.append({
+                'rule': 'zone_crowded',
+                'zone': zone_id,
+                'delta': str(ep),
+                'dim': 'exp',
+                'data': f"{len(zone_skus)} SKUs vs ideal {max_skus} for {zone_sqft}sqft"
             })
 
+        # Empty zone → wasted space penalty
+        if len(zone_skus) == 0:
+            exp -= 3
+            trace.append({
+                'rule': 'zone_empty',
+                'zone': zone_id,
+                'delta': '-3',
+                'dim': 'exp',
+                'data': f"{zone.get('zone_name')} has no SKUs — wasted retail space"
+            })
+
+    # ── Adjacency rules ──────────────────────────────────────────────────
     for rule in adj_rules:
         if not rule.get('enabled'):
             continue
@@ -148,8 +198,8 @@ def score_layout(layout, zones, skus, derived_params, config):
         )
         pair_key = '|'.join(sorted(cat_ids[:2]))
         real_freq = coP.get(pair_key, {}).get('frequency', 0)
-        bonus = round(real_freq * 50)
-        penalty = -round(bonus * 0.5)
+        bonus = max(2, round(real_freq * 50))
+        penalty = -max(1, round(bonus * 0.5))
         if len(zones_with) == 1:
             exp += bonus
             trace.append({
@@ -157,7 +207,7 @@ def score_layout(layout, zones, skus, derived_params, config):
                 'pair': pair_key,
                 'delta': f'+{bonus}',
                 'dim': 'exp',
-                'data': f"co_purchase={round(real_freq * 100, 1)}%"
+                'data': f"co_purchase={round(real_freq * 100, 1)}% — same zone"
             })
         elif len(zones_with) > 1:
             exp += penalty
@@ -166,29 +216,27 @@ def score_layout(layout, zones, skus, derived_params, config):
                 'pair': pair_key,
                 'delta': str(penalty),
                 'dim': 'exp',
-                'data': f"co_purchase={round(real_freq * 100, 1)}% — should be same zone"
+                'data': f"co_purchase={round(real_freq * 100, 1)}% — split across zones"
             })
 
     clamp = lambda v: min(100, max(0, round(v)))
     conv = clamp(conv)
     margin = clamp(margin)
     exp = clamp(exp)
-    brand = clamp(brand)
 
     WEIGHTS = {
-        'maximise_conversion': {'conv': 0.6, 'margin': 0.2, 'exp': 0.15, 'brand': 0.05},
-        'maximise_margin': {'conv': 0.2, 'margin': 0.5, 'exp': 0.2, 'brand': 0.1},
-        'balanced': {'conv': 0.4, 'margin': 0.3, 'exp': 0.2, 'brand': 0.1}
+        'maximise_conversion': {'conv': 0.65, 'margin': 0.20, 'exp': 0.15},
+        'maximise_margin': {'conv': 0.20, 'margin': 0.55, 'exp': 0.25},
+        'balanced': {'conv': 0.40, 'margin': 0.35, 'exp': 0.25}
     }
     w = WEIGHTS.get(config['business_objective'], WEIGHTS['balanced'])
-    overall = clamp(conv * w['conv'] + margin * w['margin'] + exp * w['exp'] + brand * w['brand'])
+    overall = clamp(conv * w['conv'] + margin * w['margin'] + exp * w['exp'])
 
     return {
         'overall': overall,
         'conversion': conv,
         'margin': margin,
         'experience': exp,
-        'brand_visibility': brand,
         'score_trace': trace,
         'weights_used': w,
         'scoring_criteria': {
@@ -203,8 +251,6 @@ def score_layout(layout, zones, skus, derived_params, config):
             'hero_conv_bonus': p['hero_conv_bonus'],
             'bills_analysed': p['total_bills_analysed'],
             'date_range': p['date_range'],
-            'zone_ranking_method': 'zone_type only (hero=1, aisle=2, back=3)',
-            'traffic_score': 'not used',
             'note': 'All thresholds derived from real POS data. Recalculated on every request.'
         }
     }

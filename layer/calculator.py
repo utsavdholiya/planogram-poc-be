@@ -1,7 +1,19 @@
 from db import get_orders_for_store, get_footfall
 from itertools import combinations
 from datetime import datetime
+from decimal import Decimal
 import statistics
+
+
+def _dejson(obj):
+    """Recursively convert Decimal to int/float for JSON safety."""
+    if isinstance(obj, Decimal):
+        return int(obj) if obj == int(obj) else float(obj)
+    if isinstance(obj, dict):
+        return {k: _dejson(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_dejson(i) for i in obj]
+    return obj
 
 SEASON_MAP = {
     '01': 'winter', '02': 'winter', '03': 'neutral',
@@ -12,8 +24,8 @@ SEASON_MAP = {
 
 
 def calculate_all_params(store_id: str, skus: list) -> dict:
-    raw_orders = get_orders_for_store(store_id)
-    footfall_rows = get_footfall(store_id)
+    raw_orders = _dejson(get_orders_for_store(store_id))
+    footfall_rows = _dejson(get_footfall(store_id))
 
     if not raw_orders:
         raise ValueError(

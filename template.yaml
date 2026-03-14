@@ -75,7 +75,7 @@ Resources:
       CorsConfiguration:
         AllowOrigins: ["*"]
         AllowHeaders: ["*"]
-        AllowMethods: ["GET", "POST", "OPTIONS"]
+        AllowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
 
   OrdersFunction:
     Type: AWS::Serverless::Function
@@ -114,7 +114,7 @@ Resources:
       FunctionName: planogram-poc-planogram
       CodeUri: functions/planogram/
       Handler: app.handler
-      Timeout: 60
+      Timeout: 900
       MemorySize: 1024
       Environment:
         Variables:
@@ -122,11 +122,42 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref PlanogramTable
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - "*"
+          AllowHeaders:
+            - "*"
+          AllowMethods:
+            - "GET"
+            - "POST"
       Events:
         Generate: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /planogram/generate, Method: POST } }
         Score: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /planogram/score, Method: POST } }
         Save: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /planogram/save, Method: POST } }
         Saved: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /planogram/saved, Method: GET } }
+
+  AdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: planogram-poc-admin
+      CodeUri: functions/admin/
+      Handler: app.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PlanogramTable
+      Events:
+        StoresGet: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/stores, Method: GET } }
+        StoresPost: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/stores, Method: POST } }
+        StoresPut: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/stores, Method: PUT } }
+        StoresDel: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/stores, Method: DELETE } }
+        ZonesGet: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/zones, Method: GET } }
+        ZonesPost: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/zones, Method: POST } }
+        ZonesPut: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/zones, Method: PUT } }
+        ZonesDel: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/zones, Method: DELETE } }
+        SKUsGet: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/skus, Method: GET } }
+        SKUsPut: { Type: HttpApi, Properties: { ApiId: !Ref PlanogramAPI, Path: /admin/skus, Method: PUT } }
 
   MigrateFunction:
     Type: AWS::Serverless::Function
@@ -144,6 +175,9 @@ Outputs:
     Value: !Sub https://${PlanogramAPI}.execute-api.${AWS::Region}.amazonaws.com/v1
     Export:
       Name: planogram-poc-api-url
+  PlanogramFunctionUrl:
+    Value: !GetAtt PlanogramFunctionUrl.FunctionUrl
+    Description: Direct Lambda URL (no 30s timeout)
   TableName:
     Value: !Ref PlanogramTable
   BucketName:
