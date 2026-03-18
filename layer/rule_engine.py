@@ -9,7 +9,6 @@ def decide_placements(zones, skus, derived_params, config):
     season = config['season']
     objective = config['business_objective']
     priority_skus = set(config.get('priority_skus', []))
-    campaign = config.get('campaign', '') or ''
 
     sorted_zones = sorted(zones, key=lambda z: ZONE_TYPE_RANK.get(z['zone_type'], 99))
     zone_map = {z['zone_id']: z for z in zones}
@@ -30,22 +29,22 @@ def decide_placements(zones, skus, derived_params, config):
         boost = seasonal.get(cat, {}).get(season, 1.0)
         floor = int(sku.get('floor_space', 100))
         is_hero_display = sku.get('display_type') == 'hero'
-        is_premium = sku.get('price_tier') == 'premium'
-        is_budget = sku.get('price_tier') == 'budget'
-        has_campaign = bool(campaign and sku.get('campaign_tag') == campaign)
         is_priority = sku['sku_id'] in priority_skus
         is_high_margin = margin_pct > p.get('high_margin_threshold', 20)
         is_low_margin = margin_pct < p.get('low_margin_threshold', 12)
-        is_hot_season = boost >= 1.3
-        is_cold_season = boost <= 0.7
+        seasonal_factor = boost - 1.0  # e.g. +0.4 for 1.4x, -0.3 for 0.7x
 
-        # Base score from objective
+        # Normalise both metrics to ratio-vs-average (same scale)
+        conv_norm = conv / max(p['avg_conversion_rate'], 0.0001)
+        margin_norm = margin_pct / max(p['avg_margin_pct'], 1)
+
+        # Base score from objective (both norms centered at ~1.0)
         if objective == 'maximise_conversion':
-            base = conv * boost * 10000
+            base = conv_norm * boost * 100
         elif objective == 'maximise_margin':
-            base = margin_pct * boost * 100
-        else:
-            base = (conv * 5000 + margin_pct * 50) * boost
+            base = margin_norm * boost * 100
+        else:  # balanced
+            base = (conv_norm * 50 + margin_norm * 50) * boost
 
         # Ensure base is at least 1 to avoid zero-multiply issues
         base = max(base, 1)
@@ -54,64 +53,47 @@ def decide_placements(zones, skus, derived_params, config):
         score = base
         tags = []
 
-        # Campaign match → STRONGEST signal
-        if has_campaign:
-            score += base * 1.0
-            tags.append('campaign_match')
-
         # User priority → very strong signal
         if is_priority:
             score += base * 0.8
             tags.append('user_priority')
 
-        # Hero display + hot season → strong signal
-        if is_hero_display and is_hot_season:
-            score += base * 0.6
+        # Hero display — continuous seasonal impact
+        if is_hero_display and seasonal_factor > 0:
+            score += base * seasonal_factor * 1.5
             tags.append('hero_seasonal_star')
         elif is_hero_display:
             score += base * 0.3
             tags.append('hero_display')
-
-        # Premium tier
-        if is_premium:
-            score += base * 0.2
-            tags.append('premium_tier')
 
         # High margin
         if is_high_margin:
             score += base * 0.15
             tags.append('high_margin')
 
-        # Hot season (not already counted in hero_seasonal_star)
-        if is_hot_season and 'hero_seasonal_star' not in tags:
-            score += base * 0.25
-            tags.append('seasonal_hot')
-
-        # Budget tier → push to back
-        if is_budget:
-            score -= base * 0.4
-            tags.append('budget_tier')
+        # Seasonal impact — continuous, proportional to ML boost
+        if seasonal_factor != 0 and 'hero_seasonal_star' not in tags:
+            score += base * seasonal_factor * 0.6
+            tags.append('seasonal_hot' if seasonal_factor > 0 else 'low_season')
 
         # Low margin → push to back
         if is_low_margin:
             score -= base * 0.2
             tags.append('low_margin')
 
-        # Cold season → push to back
-        if is_cold_season:
-            score -= base * 0.25
-            tags.append('low_season')
-
-        # Determine ideal zone type for this SKU
-        if has_campaign or is_priority:
+        # Determine ideal zone type — objective-aware
+        is_high_conv = conv_norm > 1.3
+        if is_priority:
             ideal = 'hero'
-        elif is_hero_display and (is_premium or is_hot_season):
+        elif is_hero_display and boost >= 1.15:
             ideal = 'hero'
-        elif is_budget and is_low_margin:
+        elif boost <= 0.85:
             ideal = 'back'
-        elif is_budget or is_cold_season:
-            ideal = 'back'
-        elif is_hero_display or is_premium or is_high_margin:
+        elif objective == 'maximise_margin' and is_high_margin:
+            ideal = 'hero'
+        elif objective == 'maximise_conversion' and is_high_conv:
+            ideal = 'hero'
+        elif is_hero_display or is_high_margin:
             ideal = 'aisle'
         else:
             ideal = 'aisle'
@@ -178,8 +160,8 @@ def decide_placements(zones, skus, derived_params, config):
 
         zone_id = None
 
-        # Priority 1: Campaign/priority SKUs MUST try hero first
-        if 'campaign_match' in tags or 'user_priority' in tags:
+        # Priority 1: Priority SKUs try hero first
+        if 'user_priority' in tags:
             zone_id = find_zone(hero_zones, floor)
 
         # Priority 2: If SKU has adjacency group already placed, try that zone
@@ -246,14 +228,13 @@ def decide_placements(zones, skus, derived_params, config):
                 'season': season,
                 'margin_pct': sku.get('margin_pct'),
                 'avg_margin_pct': p['avg_margin_pct'],
-                'price_tier': sku.get('price_tier'),
                 'display_type': sku.get('display_type'),
                 'is_hero_zone': zone.get('zone_type') == 'hero',
                 'placement_score': entry.get('score', 0),
                 'placement_tags': entry.get('tags', []),
                 'ideal_zone_type': entry.get('ideal', 'aisle'),
                 'co_purchase_pairs': [
-                    f"{d['category_b']} ({d['frequency_pct']}%)"
+                    f"{d['category_b']} (lift {d.get('lift', 0):.1f}x)"
                     for pair, d in co_purch.items()
                     if sku.get('cat_id', '') in pair and d['should_be_adjacent']
                 ],

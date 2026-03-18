@@ -12,6 +12,15 @@ def score_layout(layout, zones, skus, derived_params, config):
     margin = float(p['base_margin_score'])
     exp = float(p['base_exp_score'])
 
+    objective = config['business_objective']
+    # Objective-dependent multipliers for bonus/penalty scaling
+    if objective == 'maximise_conversion':
+        conv_mult, margin_mult = 1.6, 0.5
+    elif objective == 'maximise_margin':
+        conv_mult, margin_mult = 0.5, 1.6
+    else:  # balanced
+        conv_mult, margin_mult = 1.0, 1.0
+
     sku_map = {s['sku_id']: s for s in skus}
     zone_map = {z['zone_id']: z for z in zones}
     trace = []
@@ -37,7 +46,7 @@ def score_layout(layout, zones, skus, derived_params, config):
             # ── CONVERSION rules ─────────────────────────────────────
             if is_hero:
                 # Hero display SKU with above-avg conversion in hero zone
-                cb = round((cat_conv / max(p['avg_conversion_rate'], 0.0001) - 1) * 15)
+                cb = round((cat_conv / max(p['avg_conversion_rate'], 0.0001) - 1) * 15 * conv_mult)
                 if sku.get('display_type') == 'hero' and cb > 0:
                     conv += cb
                     trace.append({
@@ -48,21 +57,9 @@ def score_layout(layout, zones, skus, derived_params, config):
                         'data': f"conv {round(cat_conv * 100, 2)}% vs avg {round(p['avg_conversion_rate'] * 100, 2)}%"
                     })
 
-                # Campaign SKU at hero zone
-                if sku.get('campaign_tag') and sku.get('campaign_tag') == config.get('campaign'):
-                    b = max(3, round(season_bonus * 1.5))
-                    conv += b
-                    trace.append({
-                        'rule': 'campaign_at_hero',
-                        'sku': sku['sku_id'],
-                        'delta': f'+{b}',
-                        'dim': 'conv',
-                        'data': f"campaign={sku.get('campaign_tag')}, season_bonus={season_bonus}"
-                    })
-
                 # Priority SKU at hero zone
                 if sku['sku_id'] in config.get('priority_skus', []):
-                    pb = round(p['hero_conv_bonus'] * 0.8)
+                    pb = round(p['hero_conv_bonus'] * 0.8 * conv_mult)
                     conv += pb
                     trace.append({
                         'rule': 'priority_sku_at_hero',
@@ -72,45 +69,29 @@ def score_layout(layout, zones, skus, derived_params, config):
                         'data': 'manually tagged as priority'
                     })
 
-                # Budget tier in hero → penalise conversion
-                if sku.get('price_tier') == 'budget':
-                    bp = -round(p['hero_conv_bonus'] * 0.3)
-                    conv += bp
+            # Seasonal: continuous ML-derived bonus
+            if season_bonus != 0:
+                if is_hero:
+                    sb = round(season_bonus * conv_mult)
+                elif is_aisle:
+                    sb = round(season_bonus * conv_mult * 0.4)
+                else:
+                    sb = 0
+                if sb != 0:
+                    conv += sb
                     trace.append({
-                        'rule': 'budget_tier_at_hero',
+                        'rule': 'seasonal_boost' if sb > 0 else 'seasonal_drag',
                         'sku': sku['sku_id'],
-                        'delta': str(bp),
+                        'delta': f'+{sb}' if sb > 0 else str(sb),
                         'dim': 'conv',
-                        'data': 'budget tier in hero zone hurts conversion'
+                        'data': f"ML seasonal bonus {season_bonus}pts (boost {season_boost}x in {config['season']})"
                     })
-
-            # Seasonal rules (hero zone only)
-            if is_hero and season_boost >= 1.3:
-                sb = round(season_boost * 6)
-                conv += sb
-                trace.append({
-                    'rule': 'high_season_at_hero',
-                    'sku': sku['sku_id'],
-                    'delta': f'+{sb}',
-                    'dim': 'conv',
-                    'data': f"boost {season_boost}x in {config['season']}"
-                })
-            elif is_hero and season_boost <= 0.7:
-                sb = -round((1 - season_boost) * 12)
-                conv += sb
-                trace.append({
-                    'rule': 'low_season_at_hero',
-                    'sku': sku['sku_id'],
-                    'delta': str(sb),
-                    'dim': 'conv',
-                    'data': f"boost {season_boost}x in {config['season']} — off season"
-                })
 
             # ── MARGIN rules ─────────────────────────────────────────
             if is_hero and sku_margin > p['high_margin_threshold']:
                 mb = round(
                     (sku_margin - p['avg_margin_pct'])
-                    / max(p['avg_margin_pct'], 1) * 20
+                    / max(p['avg_margin_pct'], 1) * 20 * margin_mult
                 )
                 margin += mb
                 trace.append({
@@ -124,7 +105,7 @@ def score_layout(layout, zones, skus, derived_params, config):
             if is_hero and sku_margin < p['low_margin_threshold']:
                 mp = -round(
                     (p['avg_margin_pct'] - sku_margin)
-                    / max(p['avg_margin_pct'], 1) * 25
+                    / max(p['avg_margin_pct'], 1) * 25 * margin_mult
                 )
                 margin += mp
                 trace.append({
@@ -139,7 +120,7 @@ def score_layout(layout, zones, skus, derived_params, config):
             if is_aisle and sku_margin > p['high_margin_threshold']:
                 mb = round(
                     (sku_margin - p['avg_margin_pct'])
-                    / max(p['avg_margin_pct'], 1) * 8
+                    / max(p['avg_margin_pct'], 1) * 8 * margin_mult
                 )
                 margin += mb
                 trace.append({
@@ -187,7 +168,7 @@ def score_layout(layout, zones, skus, derived_params, config):
                 'data': f"{zone.get('zone_name')} has no SKUs — wasted retail space"
             })
 
-    # ── Adjacency rules ──────────────────────────────────────────────────
+    # ── Adjacency rules (lift-based) ─────────────────────────────────────
     for rule in adj_rules:
         if not rule.get('enabled'):
             continue
@@ -197,9 +178,11 @@ def score_layout(layout, zones, skus, derived_params, config):
             if any(sku_map.get(sid, {}).get('cat_id') in cat_ids for sid in sids)
         )
         pair_key = '|'.join(sorted(cat_ids[:2]))
-        real_freq = coP.get(pair_key, {}).get('frequency', 0)
-        bonus = max(2, round(real_freq * 50))
-        penalty = -max(1, round(bonus * 0.5))
+        pair_data = coP.get(pair_key, {})
+        lift = float(pair_data.get('lift', 1.0))
+        real_freq = float(pair_data.get('frequency', 0))
+        bonus = max(2, round(lift * 3))
+        penalty = -max(1, round(lift * 1.5))
         if len(zones_with) == 1:
             exp += bonus
             trace.append({
@@ -207,7 +190,7 @@ def score_layout(layout, zones, skus, derived_params, config):
                 'pair': pair_key,
                 'delta': f'+{bonus}',
                 'dim': 'exp',
-                'data': f"co_purchase={round(real_freq * 100, 1)}% — same zone"
+                'data': f"lift={lift}x, co_purchase={round(real_freq * 100, 1)}% — same zone"
             })
         elif len(zones_with) > 1:
             exp += penalty
@@ -216,7 +199,7 @@ def score_layout(layout, zones, skus, derived_params, config):
                 'pair': pair_key,
                 'delta': str(penalty),
                 'dim': 'exp',
-                'data': f"co_purchase={round(real_freq * 100, 1)}% — split across zones"
+                'data': f"lift={lift}x, co_purchase={round(real_freq * 100, 1)}% — split across zones"
             })
 
     clamp = lambda v: min(100, max(0, round(v)))
@@ -251,6 +234,8 @@ def score_layout(layout, zones, skus, derived_params, config):
             'hero_conv_bonus': p['hero_conv_bonus'],
             'bills_analysed': p['total_bills_analysed'],
             'date_range': p['date_range'],
-            'note': 'All thresholds derived from real POS data. Recalculated on every request.'
+            'ml_trained': p.get('ml_trained', False),
+            'ml_trained_at': p.get('ml_trained_at', ''),
+            'note': 'All thresholds derived from sales analysis (purchase patterns + seasonal trends + sales prediction).'
         }
     }

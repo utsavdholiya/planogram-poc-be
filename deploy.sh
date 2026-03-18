@@ -24,7 +24,7 @@ echo "[2/4] Deploying to AWS..."
 if [ -n "$ANTHROPIC_API_KEY" ]; then
   sam deploy --profile "$PROFILE" --parameter-overrides "AnthropicApiKey=$ANTHROPIC_API_KEY"
 else
-  sam deploy --profile "$PROFILE"
+  sam deploy --resolve-image-repos --profile "$PROFILE"
 fi
 
 # Seed database

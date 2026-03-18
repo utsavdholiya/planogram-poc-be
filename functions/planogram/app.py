@@ -62,7 +62,6 @@ def _generate(event):
             'sq_ft': store.get('sq_ft'),
             'business_objective': body['business_objective'],
             'season': body['season'],
-            'campaign': body.get('campaign'),
             'priority_skus': body.get('priority_skus', [])
         }
 
@@ -123,7 +122,6 @@ def _score(event):
         config = {
             'business_objective': body.get('business_objective', 'balanced'),
             'season': body.get('season', 'neutral'),
-            'campaign': body.get('campaign'),
             'priority_skus': body.get('priority_skus', [])
         }
         return _ok(score_layout(layout, zones, skus, derived, config))

@@ -32,7 +32,7 @@ def generate_explanations(layout, placement_reasons, scores,
         zone_cat_ids = {s['cat_id'] for s in zone_skus}
 
         confirmed_pairs = [
-            f"{d['category_a']} + {d['category_b']} ({d['frequency_pct']}% co-purchase)"
+            f"{d['category_a']} + {d['category_b']} (lift {d.get('lift', 0):.1f}x, {d['frequency_pct']}% co-purchase)"
             for pair, d in co_purch.items()
             if d['category_a'] in zone_cat_ids and d['category_b'] in zone_cat_ids
             and d['should_be_adjacent']
@@ -82,8 +82,6 @@ def generate_explanations(layout, placement_reasons, scores,
                 f"Place '{lead}' at eye level at zone entrance "
                 f"with clear pricing and demo unit."
             )
-            if config.get('campaign'):
-                action += f" Activate '{config['campaign']}' campaign materials."
         elif zone.get('zone_type') == 'back':
             action = (
                 "Add directional signage from entry. "
@@ -106,7 +104,8 @@ def generate_explanations(layout, placement_reasons, scores,
                 f"conv={round(zone_avg_conv * 100, 2)}%, "
                 f"boost={round(zone_avg_boost, 2)}x, "
                 f"bills={p['total_bills_analysed']}, "
-                f"period={p['date_range']['from']}->{p['date_range']['to']}"
+                f"period={p['date_range']['from']}->{p['date_range']['to']}, "
+                f"ml_trained={p.get('ml_trained_at', 'N/A')}"
             ),
             'action_for_manager': action
         })
@@ -134,11 +133,7 @@ def generate_explanations(layout, placement_reasons, scores,
             f"({round(c / p['avg_conversion_rate'], 1)}x avg), "
             f"margin {m}%, {season} boost {b}x."
         ),
-        'action': (
-            f"Ensure hero display placement. Add promotional signage."
-            + (f" Activate '{s['campaign_tag']}' campaign."
-               if s.get('campaign_tag') else "")
-        )
+        'action': "Ensure hero display placement. Add promotional signage."
     } for s, _, c, b, m in top_3]
 
     bottom_3 = sorted(sku_scores, key=lambda x: x[1])[:3]
@@ -170,14 +165,15 @@ def generate_explanations(layout, placement_reasons, scores,
     top_cat = max(conv_rates.items(), key=lambda x: x[1]) if conv_rates else ('N/A', 0)
     best_pairs = sorted(
         [d for d in co_purch.values() if d['should_be_adjacent']],
-        key=lambda x: x['frequency'], reverse=True
+        key=lambda x: x.get('lift', 0), reverse=True
     )
     pair_text = ''
     if best_pairs:
         bp = best_pairs[0]
         pair_text = (
             f" Strongest pair {bp['category_a']} + {bp['category_b']} "
-            f"({bp['frequency_pct']}%, {bp['bills_together']}/{bp['total_bills']} bills) "
+            f"(lift {bp.get('lift', 0):.1f}x, {bp['frequency_pct']}%, "
+            f"{bp['bills_together']}/{bp['total_bills']} bills) "
             f"grouped in same zone."
         )
 

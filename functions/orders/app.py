@@ -4,8 +4,10 @@ import csv
 import io
 import uuid
 
+from collections import defaultdict
+
 sys.path.insert(0, '/opt/python')
-from db import get_all_skus, get_store, batch_put_orders, put_batch, get_batches
+from db import get_all_skus, get_store, batch_put_orders, put_batch, get_batches, get_orders_for_store
 
 REQUIRED_COLS = {'bill_no', 'date', 'store_id', 'cat_id', 'sku_id', 'units_sold'}
 
@@ -19,6 +21,8 @@ def handler(event, context):
         return _manual(event)
     elif '/summary' in path and method == 'GET':
         return _summary(event)
+    elif '/analytics' in path and method == 'GET':
+        return _analytics(event)
     elif '/history' in path and method == 'GET':
         return _history(event)
     return _err(404, 'Not found')
@@ -168,6 +172,66 @@ def _history(event):
         if not store_id:
             return _err(400, 'store_id required')
         return _ok({'batches': get_batches(store_id)})
+    except Exception as e:
+        return _err(500, str(e))
+
+
+def _analytics(event):
+    try:
+        qs = event.get('queryStringParameters') or {}
+        store_id = qs.get('store_id')
+        if not store_id:
+            return _err(400, 'store_id required')
+
+        orders = get_orders_for_store(store_id)
+        skus = get_all_skus()
+        sku_map = {s['sku_id']: s for s in skus}
+
+        # Category name lookup from SKUs
+        cat_names = {}
+        for s in skus:
+            cid = s.get('cat_id', '')
+            if cid and cid not in cat_names:
+                cat_names[cid] = s.get('cat_name', cid)
+
+        # Aggregate by month + category
+        cat_agg = defaultdict(int)
+        sku_agg = defaultdict(int)
+
+        for o in orders:
+            date_str = o.get('order_date', '')
+            if len(date_str) >= 7:
+                month = date_str[:7]  # YYYY-MM
+            else:
+                continue
+            cat_id = o.get('cat_id', '')
+            sku_id = o.get('sku_id', '')
+            units = int(o.get('units_sold', 0))
+
+            cat_agg[(month, cat_id)] += units
+            sku_agg[(month, sku_id)] += units
+
+        by_category = []
+        for (month, cat_id), units in sorted(cat_agg.items()):
+            by_category.append({
+                'month': month,
+                'cat_id': cat_id,
+                'cat_name': cat_names.get(cat_id, cat_id),
+                'units': units,
+            })
+
+        by_sku = []
+        for (month, sku_id), units in sorted(sku_agg.items()):
+            sku_info = sku_map.get(sku_id, {})
+            by_sku.append({
+                'month': month,
+                'sku_id': sku_id,
+                'sku_name': sku_info.get('sku_name', sku_id),
+                'cat_id': sku_info.get('cat_id', ''),
+                'units': units,
+            })
+
+        return _ok({'by_category': by_category, 'by_sku': by_sku})
     except Exception as e:
         return _err(500, str(e))
 

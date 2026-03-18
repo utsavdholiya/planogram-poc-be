@@ -1,6 +1,4 @@
-from db import get_orders_for_store, get_footfall
-from itertools import combinations
-from datetime import datetime
+from db import get_ml_params
 from decimal import Decimal
 import statistics
 
@@ -15,125 +13,80 @@ def _dejson(obj):
         return [_dejson(i) for i in obj]
     return obj
 
-SEASON_MAP = {
-    '01': 'winter', '02': 'winter', '03': 'neutral',
-    '04': 'summer', '05': 'summer', '06': 'summer',
-    '07': 'summer', '08': 'monsoon', '09': 'monsoon',
-    '10': 'festive', '11': 'winter', '12': 'winter'
-}
-
 
 def calculate_all_params(store_id: str, skus: list) -> dict:
-    raw_orders = _dejson(get_orders_for_store(store_id))
-    footfall_rows = _dejson(get_footfall(store_id))
+    # ── Load ML params (no fallback — training required) ──────────────────
+    adjacency_raw = get_ml_params(store_id, 'adjacency')
+    seasonal_raw = get_ml_params(store_id, 'seasonal')
+    conversion_raw = get_ml_params(store_id, 'conversion')
 
-    if not raw_orders:
+    if not adjacency_raw or not seasonal_raw or not conversion_raw:
+        missing = []
+        if not adjacency_raw:
+            missing.append('adjacency')
+        if not seasonal_raw:
+            missing.append('seasonal')
+        if not conversion_raw:
+            missing.append('conversion')
         raise ValueError(
-            f"No orders found for store {store_id}. "
-            "Please upload orders data before generating a planogram."
-        )
-    if not footfall_rows:
-        raise ValueError(
-            f"No footfall data found for store {store_id}. "
-            "Please enter weekly footfall data before generating a planogram."
+            f"ML models not trained for store {store_id}. "
+            f"Missing: {', '.join(missing)}. Train models first via POST /ml/train."
         )
 
-    avg_weekly_footfall = statistics.mean(
-        [int(f['weekly_count']) for f in footfall_rows]
-    )
+    adjacency_data = _dejson(adjacency_raw.get('data', {}))
+    seasonal_data = _dejson(seasonal_raw.get('data', {}))
+    conversion_data = _dejson(conversion_raw.get('data', {}))
 
-    orders = []
-    for o in raw_orders:
-        date = str(o['order_date'])
-        month = date[5:7]
-        orders.append({
-            'bill_no': o['bill_no'],
-            'order_date': date,
-            'cat_id': o['cat_id'],
-            'sku_id': o['sku_id'],
-            'units_sold': int(o['units_sold']),
-            'month': month,
-            'season': SEASON_MAP.get(month, 'neutral')
-        })
+    ml_trained_at = adjacency_raw.get('trained_at', '')
 
-    dates = [datetime.fromisoformat(o['order_date']) for o in orders]
-    min_date = min(dates)
-    max_date = max(dates)
-    total_weeks = max(1.0, (max_date - min_date).days / 7.0)
-
-    cat_totals = {}
-    for o in orders:
-        cat_totals[o['cat_id']] = cat_totals.get(o['cat_id'], 0) + o['units_sold']
-    weekly_units_sold = {
-        cat: round(total / total_weeks, 2)
-        for cat, total in cat_totals.items()
-    }
-
-    conversion_rates = {
-        cat: round(weekly / avg_weekly_footfall, 6)
-        for cat, weekly in weekly_units_sold.items()
-    }
-
-    bills = {}
-    for o in orders:
-        bills.setdefault(o['bill_no'], set()).add(o['cat_id'])
-
-    total_bills = len(bills)
-    pair_counts = {}
-    for cats in bills.values():
-        for a, b in combinations(sorted(cats), 2):
-            key = f"{a}|{b}"
-            pair_counts[key] = pair_counts.get(key, 0) + 1
-
+    # ── Build co_purchase_frequency from ML adjacency (includes lift) ─────
     co_purchase_frequency = {}
-    for pair, count in pair_counts.items():
-        cat_a, cat_b = pair.split('|')
-        freq = round(count / total_bills, 4) if total_bills > 0 else 0
-        co_purchase_frequency[pair] = {
-            'category_a': cat_a,
-            'category_b': cat_b,
-            'frequency': freq,
-            'frequency_pct': round(freq * 100, 1),
-            'bills_together': count,
-            'total_bills': total_bills,
-            'should_be_adjacent': freq >= 0.20
+    for pair_key, pair_data in adjacency_data.items():
+        co_purchase_frequency[pair_key] = {
+            'category_a': pair_data['category_a'],
+            'category_b': pair_data['category_b'],
+            'frequency': float(pair_data.get('frequency', 0)),
+            'frequency_pct': float(pair_data.get('frequency_pct', 0)),
+            'lift': float(pair_data.get('lift', 1.0)),
+            'confidence': float(pair_data.get('confidence', 0)),
+            'support': float(pair_data.get('support', 0)),
+            'bills_together': int(pair_data.get('bills_together', 0)),
+            'total_bills': int(pair_data.get('total_bills', 0)),
+            'should_be_adjacent': float(pair_data.get('lift', 1.0)) > 1.2,
         }
 
+    # ── Build seasonal_boosts from ML Prophet output ──────────────────────
+    seasonal_boosts = {}
+    for cat_id, boosts in seasonal_data.items():
+        seasonal_boosts[cat_id] = {
+            s: float(boosts.get(s, 1.0))
+            for s in ('summer', 'monsoon', 'winter')
+        }
+
+    # ── Build conversion_rates from ML XGBoost output ─────────────────────
+    conversion_rates = {
+        cat: float(rate) for cat, rate in conversion_data.items()
+    }
+
+    # ── Build adjacency_rules from pairs where lift > 1.2 ────────────────
     adjacency_rules = []
     for i, (pair, data) in enumerate(sorted(
         [(p, d) for p, d in co_purchase_frequency.items() if d['should_be_adjacent']],
-        key=lambda x: x[1]['frequency'], reverse=True
+        key=lambda x: x[1]['lift'], reverse=True
     )):
+        lift = data['lift']
         adjacency_rules.append({
             'rule_id': f"adj_{str(i + 1).zfill(2)}",
             'name': f"{data['category_a']} + {data['category_b']}",
             'categories': [data['category_a'], data['category_b']],
             'co_purchase_pct': data['frequency_pct'],
-            'score_bonus': round(data['frequency'] * 50),
-            'penalty': -round(data['frequency'] * 25),
+            'lift': lift,
+            'score_bonus': max(2, round(lift * 3)),
+            'penalty': -max(1, round(lift * 1.5)),
             'enabled': True
         })
 
-    seasons = ['summer', 'monsoon', 'festive', 'winter', 'neutral']
-    months_in_season = {'summer': 4, 'monsoon': 2, 'festive': 1, 'winter': 4, 'neutral': 1}
-
-    cat_season_units = {}
-    for o in orders:
-        cat_season_units.setdefault(o['cat_id'], {})
-        cat_season_units[o['cat_id']][o['season']] = (
-            cat_season_units[o['cat_id']].get(o['season'], 0) + o['units_sold']
-        )
-
-    seasonal_boosts = {}
-    for cat, season_data in cat_season_units.items():
-        total = sum(season_data.values())
-        monthly_avg = total / 12 if total > 0 else 1
-        seasonal_boosts[cat] = {
-            s: round((season_data.get(s, 0) / months_in_season[s]) / monthly_avg, 2)
-            if monthly_avg > 0 else 1.0
-            for s in seasons
-        }
-
+    # ── Scoring params (from SKU metadata, not ML) ───────────────────────
     all_conv = list(conversion_rates.values())
     avg_conv = round(statistics.mean(all_conv), 6) if all_conv else 0.001
     all_margins = [float(s['margin_pct']) for s in skus]
@@ -141,24 +94,29 @@ def calculate_all_params(store_id: str, skus: list) -> dict:
     avg_footprint = round(statistics.mean([int(s['floor_space']) for s in skus]), 2)
     top_conv = max(all_conv + [avg_conv])
     hero_bonus = round((top_conv / avg_conv - 1) * 20) if avg_conv > 0 else 10
-    base_conv = min(100, max(0, round(avg_conv * 100 * 15)))
+    base_conv = 70
+
+    total_bills = max(
+        (d.get('total_bills', 0) for d in co_purchase_frequency.values()),
+        default=0
+    )
 
     adj_bonuses, adj_penalties = {}, {}
     for pair, data in co_purchase_frequency.items():
         if data['should_be_adjacent']:
-            adj_bonuses[pair] = round(data['frequency'] * 50)
-            adj_penalties[pair] = -round(data['frequency'] * 25)
+            lift = data['lift']
+            adj_bonuses[pair] = max(2, round(lift * 3))
+            adj_penalties[pair] = -max(1, round(lift * 1.5))
 
+    seasons = ['summer', 'monsoon', 'winter']
     seasonal_bonuses = {}
     for cat, boosts in seasonal_boosts.items():
         seasonal_bonuses[cat] = {
-            s: round((boosts[s] - 1) * base_conv * 0.3)
+            s: round((boosts.get(s, 1.0) - 1) * base_conv * 0.3)
             for s in seasons
         }
 
     return {
-        'avg_weekly_footfall': avg_weekly_footfall,
-        'weekly_units_sold': weekly_units_sold,
         'conversion_rates': conversion_rates,
         'co_purchase_frequency': co_purchase_frequency,
         'seasonal_boosts': seasonal_boosts,
@@ -179,8 +137,16 @@ def calculate_all_params(store_id: str, skus: list) -> dict:
             'seasonal_conv_bonuses': seasonal_bonuses,
             'total_bills_analysed': total_bills,
             'date_range': {
-                'from': min_date.date().isoformat(),
-                'to': max_date.date().isoformat()
-            }
+                'from': ml_trained_at[:10] if ml_trained_at else '',
+                'to': ml_trained_at[:10] if ml_trained_at else ''
+            },
+            'ml_trained': True,
+            'ml_trained_at': ml_trained_at,
+        },
+        'ml_metadata': {
+            'adjacency_model': 'fp_growth',
+            'seasonal_model': 'prophet',
+            'conversion_model': 'gradient_boosting',
+            'trained_at': ml_trained_at,
         }
     }

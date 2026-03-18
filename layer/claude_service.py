@@ -46,7 +46,7 @@ Placement decisions made by rule engine. Explain each zone in plain English. Cit
 
 CONTEXT:
 Store: {config.get('store_name')} | Season: {config['season']}
-Objective: {config['business_objective']} | Campaign: {config.get('campaign', 'none')}
+Objective: {config['business_objective']}
 Bills analysed: {p['total_bills_analysed']} | Period: {p['date_range']['from']} to {p['date_range']['to']}
 Store avg conversion: {round(p['avg_conversion_rate'] * 100, 2)}% | Avg margin: {p['avg_margin_pct']}%
 Layout score: {scores['overall']}/100
